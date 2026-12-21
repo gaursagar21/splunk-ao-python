@@ -423,10 +423,12 @@ agent_control.init(
 ```
 
 Agent Control requires the Agent Stream target ID; the project can still be
-configured by name with `SPLUNK_AO_PROJECT`. The helper resolves an explicit
-Agent Stream ID, `SPLUNK_AO_AGENT_STREAM_ID` (or the deprecated
-`SPLUNK_AO_LOG_STREAM_ID` alias), or an already-initialized
-`splunk_ao_context` logger with resolved IDs. It does not import the Agent
+configured by name with `SPLUNK_AO_PROJECT`. The helper looks for an explicit
+stream ID argument, a local simulation session, and an ID set with
+`splunk_ao_context(agent_stream_id=...)`, in that order. It then checks
+`SPLUNK_AO_AGENT_STREAM_ID` (or its deprecated `SPLUNK_AO_LOG_STREAM_ID` alias)
+and an already-initialized logger with resolved IDs. Inbound simulation baggage
+does not select an Agent Control target. The helper does not import the Agent
 Control SDK or resolve Agent Stream names over the network. If you use a direct
 Agent Control client instead of `agent_control.init(...)`, pass
 `target.target_type` and `target.target_id` on each evaluation call.

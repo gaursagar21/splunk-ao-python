@@ -130,7 +130,8 @@ CI supports Python 3.11–3.14; root CI also spans Linux, macOS, and Windows.
   environment, then deployment defaults. Configured routing must agree in OTLP headers and Resource attributes.
 - Simulation spans use the local session route, or validated inbound UUIDs when the receiving service explicitly
   trusts simulation baggage. Capture the route and simulation attributes at span start. A simulation span's Resource
-  takes precedence over the configured fallback headers. Never use baggage to select a credential or endpoint.
+  takes precedence over the configured fallback headers on direct AO ingestion. Never use baggage to select a
+  credential or endpoint.
   Destination-only SDK scopes inside a simulation inherit the current conversation ID. The default OpenAI Agents
   processor selects its logger at simulation trace start and uses it for every callback on that trace.
 - `OTEL_RESOURCE_ATTRIBUTES` is not an SDK routing override. Remove reserved routing keys before merging it.

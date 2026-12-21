@@ -322,7 +322,7 @@ def test_plain_simulation_processor_adds_tags_without_changing_provider_resource
         provider.shutdown()
 
 
-def test_native_processor_releases_simulation_route_when_unfinished_span_is_discarded():
+def test_native_processor_releases_unfinished_simulation_route_during_a_route_update():
     provider = TracerProvider()
     processor = otel.SplunkAOSpanProcessor(_exporter=InMemorySpanExporter())
     provider.add_span_processor(processor)
@@ -330,8 +330,12 @@ def test_native_processor_releases_simulation_route_when_unfinished_span_is_disc
         with simulation_span_context(SimulationSpanContext(uuid4(), uuid4(), uuid4(), uuid4())):
             unfinished = provider.get_tracer(__name__).start_span("unfinished")
         assert len(processor._simulation_routes) == 1
-        del unfinished
-        gc.collect()
-        assert not processor._simulation_routes
+        with processor._simulation_routes_lock:
+            # Detect a non-reentrant lock before triggering the cleanup callback.
+            assert processor._simulation_routes_lock.acquire(blocking=False)
+            processor._simulation_routes_lock.release()
+            del unfinished
+            gc.collect()
+            assert not processor._simulation_routes
     finally:
         provider.shutdown()

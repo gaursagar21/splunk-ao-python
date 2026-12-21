@@ -6,7 +6,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import Context, ContextVar
 from functools import partial
-from threading import Lock
+from threading import Lock, RLock
 from typing import Any, Protocol, cast
 from weakref import ref
 
@@ -268,7 +268,7 @@ class SplunkAOSpanProcessor(SpanProcessor):
         self._project = getattr(self._exporter, "project", project)
         self._agentstream = getattr(self._exporter, "agentstream", agentstream)
         self._simulation_routes: dict[tuple[int, int], tuple[ref[Span], SimulationSpanContext]] = {}
-        self._simulation_routes_lock = Lock()
+        self._simulation_routes_lock = RLock()
 
         if SpanProcessor is None:
             SpanProcessor = BatchSpanProcessor
@@ -288,12 +288,10 @@ class SplunkAOSpanProcessor(SpanProcessor):
                 span.set_attribute(key, value)
             span_context = span.get_span_context()
             route_key = (span_context.trace_id, span_context.span_id)
+            # Garbage collection can release another span during a route update.
+            span_ref = ref(span, partial(self._discard_simulation_route, route_key))
             with self._simulation_routes_lock:
-                # An unfinished span can be discarded without an on_end callback.
-                self._simulation_routes[route_key] = (
-                    ref(span, partial(self._discard_simulation_route, route_key)),
-                    simulation,
-                )
+                self._simulation_routes[route_key] = (span_ref, simulation)
 
         # Set dataset attributes for ground truth/reference output support
         _apply_dataset_attributes(

@@ -218,8 +218,9 @@ The SDK evaluates destinations in this order.
 
 Resolve configured Project and Agent Stream selection by name XOR ID. Capture the configured fallback when the
 exporter is built. For simulation spans, normalized copies carry the selected project and stream IDs in their OTel
-Resource attributes. One export can contain spans with different Resources. The Resource routing takes precedence over
-the request headers for those spans. Remove conflicting reserved keys from `OTEL_RESOURCE_ATTRIBUTES`.
+Resource attributes. One export can contain spans with different Resources. Direct AO ingestion uses the Resource
+destination for those spans, even when the request header specifies an experiment. Remove conflicting reserved keys
+from `OTEL_RESOURCE_ATTRIBUTES`.
 
 The route selects the destination within the service's existing deployment and credentials. A receiving service
 must belong to the same organization as the scenario. For direct OTLP ingestion, its API key needs `log_data`
