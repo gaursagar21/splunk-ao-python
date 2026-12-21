@@ -24,7 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Simulation routing takes precedence over a nested destination-only `splunk_ao_context()` on direct AO OTLP export.
+- On direct AO OTLP export, simulation routing takes precedence over configured projects, streams, and experiments.
+  This includes explicit SDK loggers and destinations set through `splunk_ao_context()`.
 - Deploy the Agent Observability API update before using this SDK to start simulations. Run start now requires the
   project, scenario, and agent stream IDs and names in the API response.
 - Code that constructs `SimulationRun` or `SimulationSession` directly now supplies `project_name`, `scenario_name`,

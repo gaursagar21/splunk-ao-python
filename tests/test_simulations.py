@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable, Generator
+from contextlib import ExitStack
 from functools import partial
 from typing import Any
 from unittest.mock import MagicMock
@@ -37,6 +38,7 @@ from splunk_ao.otel import SplunkAOSpanProcessor
 from splunk_ao.schema.content_blocks import DataContentBlock
 from splunk_ao.schema.message import LoggedMessage, Message
 from splunk_ao.session_context import get_effective_session_id, get_session_selection
+from splunk_ao.simulation_context import SimulationSpanContext, context_with_simulation_baggage
 from splunk_ao.simulations import (
     BooleanToolResult,
     GeneratedMessage,
@@ -1153,6 +1155,55 @@ class TestSessions:
         assert span.attributes["splunk_ao.simulation.run_id"] == str(RUN_ID)
         assert span.attributes["splunk_ao.simulation.scenario_id"] == str(SCENARIO_ID)
         assert restored is default
+
+    @pytest.mark.parametrize("inbound", (False, True), ids=("local-session", "trusted-baggage"))
+    def test_standalone_simulation_spans_override_an_explicit_experiment(
+        self, monkeypatch: pytest.MonkeyPatch, inbound: bool
+    ) -> None:
+        # Given: the real standalone normalization path with an in-memory transport
+        exporter = InMemorySpanExporter()
+        factory = MagicMock(return_value=exporter)
+        build_exporter = partial(logger_module.build_standalone_exporter, _exporter_factory=factory)
+        monkeypatch.setattr(logger_module, "build_standalone_exporter", build_exporter)
+        monkeypatch.setattr(logger_module, "build_span_sink", build_span_sink)
+        experiment_id = str(uuid4())
+
+        @log(span_type="workflow")
+        def answer() -> None:
+            pass
+
+        # When: the same configured experiment logger runs with and without simulation context
+        with ExitStack() as context:
+            if inbound:
+                monkeypatch.setenv("SPLUNK_AO_TRUST_SIMULATION_BAGGAGE", "true")
+                session = SimulationSpanContext(PROJECT_ID, AGENT_STREAM_ID, RUN_ID, SCENARIO_ID)
+                parent = baggage.set_baggage("gen_ai.conversation.id", str(SESSION_ID), context=otel_context.Context())
+                parent = context_with_simulation_baggage(parent, session)
+                context.callback(otel_context.detach, otel_context.attach(parent))
+            else:
+                context.enter_context(simulations.session_context(SESSION))
+            with splunk_ao_context(project_id=str(OTHER_PROJECT_ID), experiment_id=experiment_id):
+                answer()
+        with splunk_ao_context(project_id=str(OTHER_PROJECT_ID), experiment_id=experiment_id):
+            answer()
+
+        # Then: the request headers keep the fallback while the simulation Resource selects the scenario
+        assert factory.call_count == 1
+        headers = factory.call_args.kwargs["headers"]
+        assert headers["projectid"] == str(OTHER_PROJECT_ID)
+        assert headers["experimentid"] == experiment_id
+        assert "logstreamid" not in headers
+        simulated, ordinary = exporter.get_finished_spans()
+        assert simulated.resource.attributes["splunk_ao.project.id"] == str(PROJECT_ID)
+        assert simulated.resource.attributes["splunk_ao.logstream.id"] == str(AGENT_STREAM_ID)
+        assert "splunk_ao.experiment.id" not in simulated.resource.attributes
+        assert simulated.attributes["gen_ai.conversation.id"] == str(SESSION_ID)
+        assert simulated.attributes["splunk_ao.simulation.run_id"] == str(RUN_ID)
+        assert simulated.attributes["splunk_ao.simulation.scenario_id"] == str(SCENARIO_ID)
+        assert ordinary.resource.attributes["splunk_ao.project.id"] == str(OTHER_PROJECT_ID)
+        assert ordinary.resource.attributes["splunk_ao.experiment.id"] == experiment_id
+        assert "splunk_ao.logstream.id" not in ordinary.resource.attributes
+        assert "splunk_ao.simulation.run_id" not in ordinary.attributes
 
     @pytest.mark.parametrize("deployment", ("standalone", "o11y"))
     @pytest.mark.parametrize("trusted_baggage", (False, True), ids=("default", "trusted-downstream"))

@@ -866,6 +866,11 @@ from this list.
 3. The configured destination, using SDK arguments, context, and environment variables in that order.
 4. The deployment's default project and Agent Stream.
 
+For direct export, a simulation route takes priority over the configured project, Agent Stream, or experiment.
+That rule applies to a logger built with explicit destination arguments, a nested `splunk_ao_context()`, and an
+explicit logger passed to the OpenAI Agents processor. The configured destination serves as the fallback when
+the span has no simulation route.
+
 The SDK sets the run and scenario attributes on each simulation span. The service keeps its own credentials
 and endpoint. Each participating service must belong to the same organization as the scenario. For direct
 OTLP ingestion, each service's API key needs `log_data` permission on the scenario's project. The project
