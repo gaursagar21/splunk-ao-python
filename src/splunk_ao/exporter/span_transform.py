@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import partial
+from typing import Any
 
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan
@@ -32,14 +34,21 @@ ROUTING_ATTRIBUTE_KEYS = frozenset(
 _MAX_DESTINATIONS_PER_REQUEST = 16
 
 
-class _SimulationRoutedSpan(ReadableSpan):
-    """A completed span whose SDK-captured simulation route is already stamped."""
+class _SimulationExportSpan(ReadableSpan):
+    """A completed span carrying the destination captured at span start."""
+
+    def __init__(self, simulation: SimulationSpanContext, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.simulation = simulation
 
 
 def _copy_span(
-    span: ReadableSpan, resource: Resource, attributes: Attributes, span_type: type[ReadableSpan] = ReadableSpan
+    span: ReadableSpan,
+    resource: Resource,
+    attributes: Attributes,
+    create_span: Callable[..., ReadableSpan] = ReadableSpan,
 ) -> ReadableSpan:
-    return span_type(
+    return create_span(
         name=span.name,
         context=span.context,
         parent=span.parent,
@@ -55,52 +64,51 @@ def _copy_span(
     )
 
 
-def copy_span_for_export(span: ReadableSpan, routing_resource: Resource | None = None) -> ReadableSpan:
+def copy_span_for_export(
+    span: ReadableSpan, routing_resource: Resource | None = None, *, route_simulations: bool = False
+) -> ReadableSpan:
     """Return an immutable span copy with final attributes and routing."""
-    if isinstance(span, _SimulationRoutedSpan):
-        if routing_resource is None:
-            return span
-        # Preserve detected defaults without reintroducing the configured destination.
-        resource_attributes = {
-            key: value for key, value in routing_resource.attributes.items() if key not in ROUTING_ATTRIBUTE_KEYS
-        }
-        resource_attributes.update(span.resource.attributes)
-        schema_url = span.resource.schema_url or routing_resource.schema_url
-        if resource_attributes == span.resource.attributes and schema_url == span.resource.schema_url:
-            return span
-        return _copy_span(span, Resource(resource_attributes, schema_url), span.attributes, _SimulationRoutedSpan)
     attributes = {key: value for key, value in (span.attributes or {}).items() if key not in ROUTING_ATTRIBUTE_KEYS}
     source_resource = span.resource or Resource({})
-    base_resource = Resource(
-        {key: value for key, value in source_resource.attributes.items() if key not in ROUTING_ATTRIBUTE_KEYS},
-        schema_url=source_resource.schema_url,
-    )
-    resource = routing_resource.merge(base_resource) if routing_resource is not None else base_resource
+    source_attributes = {
+        key: value for key, value in source_resource.attributes.items() if key not in ROUTING_ATTRIBUTE_KEYS
+    }
+    if route_simulations and isinstance(span, _SimulationExportSpan):
+        # Preserve detected defaults without reintroducing the configured destination.
+        resource_attributes = {
+            key: value
+            for key, value in (routing_resource.attributes if routing_resource is not None else {}).items()
+            if key not in ROUTING_ATTRIBUTE_KEYS
+        }
+        resource_attributes.update(source_attributes)
+        resource_attributes["splunk_ao.project.id"] = str(span.simulation.project_id)
+        resource_attributes["splunk_ao.logstream.id"] = str(span.simulation.agent_stream_id)
+        schema_url = source_resource.schema_url or (routing_resource.schema_url if routing_resource is not None else "")
+        resource = Resource(resource_attributes, schema_url=schema_url)
+    else:
+        base_resource = Resource(source_attributes, schema_url=source_resource.schema_url)
+        resource = routing_resource.merge(base_resource) if routing_resource is not None else base_resource
     return _copy_span(span, resource, attributes)
 
 
 def route_simulation_span(span: ReadableSpan, simulation: SimulationSpanContext | None) -> ReadableSpan:
-    """Copy a completed span with the simulation route captured when it started."""
+    """Attach simulation tags and carry the captured destination to the exporter."""
     if simulation is None:
         return span
     attributes = {key: value for key, value in (span.attributes or {}).items() if key not in ROUTING_ATTRIBUTE_KEYS}
     attributes.update(simulation.span_attributes())
-    source_resource = span.resource or Resource({})
-    resource_attributes = {
-        key: value for key, value in source_resource.attributes.items() if key not in ROUTING_ATTRIBUTE_KEYS
-    }
-    resource_attributes["splunk_ao.project.id"] = str(simulation.project_id)
-    resource_attributes["splunk_ao.logstream.id"] = str(simulation.agent_stream_id)
-    resource = Resource(resource_attributes, schema_url=source_resource.schema_url)
-    return _copy_span(span, resource, attributes, _SimulationRoutedSpan)
+    return _copy_span(span, span.resource, attributes, partial(_SimulationExportSpan, simulation))
 
 
 class NormalizingSpanExporter(SpanExporter):
     """Apply SDK routing to completed spans before delegating export."""
 
-    def __init__(self, delegate: SpanExporter, routing_resource: Resource | None = None) -> None:
+    def __init__(
+        self, delegate: SpanExporter, routing_resource: Resource | None = None, *, route_simulations: bool = False
+    ) -> None:
         self._delegate = delegate
         self._routing_resource = routing_resource
+        self._route_simulations = route_simulations
 
     @property
     def delegate(self) -> SpanExporter:
@@ -114,14 +122,14 @@ class NormalizingSpanExporter(SpanExporter):
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         """Export immutable copies of the supplied spans."""
-        if not any(isinstance(span, _SimulationRoutedSpan) for span in spans):
+        if not self._route_simulations or not any(isinstance(span, _SimulationExportSpan) for span in spans):
             return self._delegate.export(tuple(copy_span_for_export(span, self._routing_resource) for span in spans))
 
         result = SpanExportResult.SUCCESS
         batch: list[ReadableSpan] = []
         destinations: set[tuple[tuple[str, str], ...]] = set()
         for span in spans:
-            normalized = copy_span_for_export(span, self._routing_resource)
+            normalized = copy_span_for_export(span, self._routing_resource, route_simulations=True)
             destination = tuple(
                 sorted(
                     (key, str(value))

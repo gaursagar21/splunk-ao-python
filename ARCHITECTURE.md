@@ -209,7 +209,7 @@ Standard GenAI attributes and structured content are the interoperability contra
 values unless a documented SDK rule fills or sanitizes them. SDK-specific wire attributes belong under `splunk_ao.*`.
 Export does not create SDK aliases for standard GenAI attributes.
 
-The SDK evaluates destinations in this order.
+The direct AO exporter evaluates destinations in this order.
 
 1. The local simulation session context.
 2. A complete set of valid simulation UUIDs in inbound baggage on a service that accepts it.
@@ -217,10 +217,10 @@ The SDK evaluates destinations in this order.
 4. The deployment default.
 
 Resolve configured Project and Agent Stream selection by name XOR ID. Capture the configured fallback when the
-exporter is built. For simulation spans, normalized copies carry the selected project and stream IDs in their OTel
-Resource attributes. One export can contain spans with different Resources. Direct AO ingestion uses the Resource
-destination for those spans, even when the request header specifies an experiment. Remove conflicting reserved keys
-from `OTEL_RESOURCE_ATTRIBUTES`.
+exporter is built. On direct AO export, each simulation span's Resource carries the selected project and stream
+IDs. Direct AO ingestion uses the Resource destination, even when the request header specifies an experiment.
+Cloud and generic OTLP exporters keep the configured destination and include simulation span tags. Remove
+conflicting reserved keys from `OTEL_RESOURCE_ATTRIBUTES`.
 
 The route selects the destination within the service's existing deployment and credentials. A receiving service
 must belong to the same organization as the scenario. For direct OTLP ingestion, its API key needs `log_data`

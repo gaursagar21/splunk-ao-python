@@ -842,9 +842,9 @@ finally:
 
 ##### Routing simulation spans
 
-Dynamic destination selection is supported for direct AO OTLP ingestion. For Splunk Observability Cloud,
-use the [dedicated simulation deployment](#configure-a-dedicated-simulation-deployment) below while
-dynamic routing through the Cloud gateway awaits validation.
+Dynamic destination selection is supported for direct AO OTLP ingestion. Cloud and generic OTLP exporters
+keep their configured destination and include the run and scenario tags. Use the
+[dedicated simulation deployment](#configure-a-dedicated-simulation-deployment) to set that destination.
 
 Call `configure_distributed_tracing()` at startup to set up SDK-managed export and propagation together. Use
 `instrument_distributed_tracing()` when you configure processors and exporters yourself. The
@@ -858,7 +858,8 @@ W3C baggage to the next service.
 - `splunk_ao.simulation.run_id`
 - `splunk_ao.simulation.scenario_id`
 
-The SDK logger and `SplunkAOSpanProcessor` use the first available destination from this list.
+For direct AO OTLP ingestion, the SDK logger and `SplunkAOSpanProcessor` use the first available destination
+from this list.
 
 1. A local `simulations.session_context(session)`.
 2. A complete set of valid simulation UUIDs in inbound baggage when the service has enabled it.

@@ -108,9 +108,9 @@ class SplunkAOOTLPExporter(SpanExporter):
     configuration, authentication, and immutable default routing. For most applications, use
     SplunkAOSpanProcessor instead, which provides a complete tracing solution.
 
-    The exporter captures default routing at construction. An SDK span with a
-    captured simulation destination carries its project and agent stream in its
-    Resource while using the same configured transport.
+    The exporter captures default routing at construction. The direct AO
+    exporter applies a captured simulation destination to the span's Resource.
+    The Cloud and generic OTLP exporters use the configured destination.
     """
 
     def __init__(
@@ -203,8 +203,9 @@ class SplunkAOSpanProcessor(SpanProcessor):
     This processor combines span processing and export capabilities into a single
     component that can be directly attached to any OpenTelemetry TracerProvider.
     It handles the complete lifecycle of spans from creation to export to Splunk AO.
-    The processor captures a simulation destination when a span starts. Outside a
-    simulation it uses the project, stream, or experiment configured on its exporter.
+    The processor captures a simulation destination when a span starts. The
+    direct AO exporter uses it for simulation spans. Other exports use the
+    configured project, stream, or experiment.
 
     Examples
     --------

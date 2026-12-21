@@ -174,4 +174,6 @@ def build_exporter(
         )
     else:
         delegate = _exporter_factory(endpoint=config.endpoint, headers=config.headers, **exporter_kwargs)
-    return NormalizingSpanExporter(delegate, create_otel_resource(routing))
+    return NormalizingSpanExporter(
+        delegate, create_otel_resource(routing), route_simulations=deployment == DeploymentMode.STANDALONE
+    )

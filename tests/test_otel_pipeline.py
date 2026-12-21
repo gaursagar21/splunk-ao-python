@@ -14,6 +14,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from splunk_ao import LlmSpan, SplunkAOLogger, otel
+from splunk_ao.deployment import StandaloneConfig
 from splunk_ao.exporter.config import RoutingAttrs
 from splunk_ao.exporter.otel_pipeline import build_otel_pipeline_exporter, use_otel_pipeline
 from splunk_ao.exporter.sink import build_span_sink
@@ -166,8 +167,9 @@ def test_otlp_http_sends_protobuf_with_trace_specific_options(pipeline, monkeypa
     receiver = requests_mock.post(endpoint, content=b"")
     provider = TracerProvider()
     provider.add_span_processor(otel.SplunkAOSpanProcessor(project_id=PROJECT, SpanProcessor=SimpleSpanProcessor))
+    simulation = SimulationSpanContext(uuid4(), uuid4(), uuid4(), uuid4())
     try:
-        with provider.get_tracer(__name__).start_as_current_span("OTLP operation"):
+        with simulation_span_context(simulation), provider.get_tracer(__name__).start_as_current_span("OTLP operation"):
             pass
     finally:
         provider.shutdown()
@@ -184,21 +186,22 @@ def test_otlp_http_sends_protobuf_with_trace_specific_options(pipeline, monkeypa
     (scope,) = resource.scope_spans
     (span,) = scope.spans
     assert span.name == "OTLP operation"
-    assert {attr.key: attr.value.string_value for attr in resource.resource.attributes}[
-        "splunk_ao.project.id"
-    ] == PROJECT
+    resource_attributes = {attr.key: attr.value.string_value for attr in resource.resource.attributes}
+    assert resource_attributes["splunk_ao.project.id"] == PROJECT
+    assert resource_attributes.get("splunk_ao.logstream.id") != str(simulation.agent_stream_id)
+    span_attributes = {attr.key: attr.value.string_value for attr in span.attributes}
+    assert span_attributes["splunk_ao.simulation.run_id"] == str(simulation.run_id)
+    assert span_attributes["splunk_ao.simulation.scenario_id"] == str(simulation.scenario_id)
 
 
-def test_simulation_routes_stay_with_native_spans_in_one_otlp_batch(pipeline, monkeypatch, requests_mock):
-    endpoint = "https://gateway.example.test/tenant/otlp"
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", endpoint)
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf")
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x-gateway-token=receiver-token")
+def test_simulation_routes_stay_with_native_spans_in_one_direct_otlp_batch(monkeypatch, requests_mock):
+    monkeypatch.setenv("SPLUNK_AO_USE_OTEL_PIPELINE", "false")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", "none")
     monkeypatch.setenv("SPLUNK_AO_TRUST_SIMULATION_BAGGAGE", "true")
     monkeypatch.setenv("OTEL_BSP_SCHEDULE_DELAY", "60000")
     monkeypatch.setenv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "512")
-    receiver = requests_mock.post(endpoint, content=b"")
+    deployment = StandaloneConfig.from_env()
+    receiver = requests_mock.post(deployment.otlp_endpoint, content=b"")
     local = SimulationSpanContext(uuid4(), uuid4(), uuid4(), uuid4())
     upstream = SimulationSpanContext(uuid4(), uuid4(), uuid4(), uuid4())
     parent = context_with_simulation_baggage(context.Context(), upstream)
@@ -237,7 +240,7 @@ def test_simulation_routes_stay_with_native_spans_in_one_otlp_batch(pipeline, mo
 
     # Then: the one request has three distinct Resources and keeps its configured auth.
     assert receiver.call_count == 1
-    assert receiver.last_request.headers["x-gateway-token"] == "receiver-token"
+    assert receiver.last_request.headers["splunk-ao-api-key"] == deployment.api_key.get_secret_value()
     resources = ExportTraceServiceRequest.FromString(receiver.last_request.body).resource_spans
     assert len(resources) == 3
     encoded = {}
@@ -267,14 +270,12 @@ def test_simulation_routes_stay_with_native_spans_in_one_otlp_batch(pipeline, mo
     assert "splunk_ao.simulation.scenario_id" not in ordinary_attrs
 
 
-def test_simulation_exports_split_batches_with_more_than_sixteen_destinations(pipeline, monkeypatch, requests_mock):
-    endpoint = "https://gateway.example.test/tenant/otlp"
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", endpoint)
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf")
+def test_simulation_exports_split_direct_batches_with_more_than_sixteen_destinations(monkeypatch, requests_mock):
+    monkeypatch.setenv("SPLUNK_AO_USE_OTEL_PIPELINE", "false")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", "none")
     monkeypatch.setenv("OTEL_BSP_SCHEDULE_DELAY", "60000")
     monkeypatch.setenv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "512")
-    receiver = requests_mock.post(endpoint, content=b"")
+    receiver = requests_mock.post(StandaloneConfig.from_env().otlp_endpoint, content=b"")
     provider = TracerProvider()
     provider.add_span_processor(otel.SplunkAOSpanProcessor(project_id=PROJECT, agent_stream_id=STREAM))
     tracer = provider.get_tracer(__name__)
