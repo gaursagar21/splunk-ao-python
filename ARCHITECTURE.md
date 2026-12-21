@@ -222,6 +222,9 @@ IDs. Direct AO ingestion uses the Resource destination, even when the request he
 Cloud and generic OTLP exporters keep the configured destination and include simulation span tags. Remove
 conflicting reserved keys from `OTEL_RESOURCE_ATTRIBUTES`.
 
+Direct AO ingestion reports a permanently refused destination through OTLP partial success when another
+destination is accepted. The receiver stores the accepted spans. Retryable failures can apply to the whole request.
+
 The route selects the destination within the service's existing deployment and credentials. A receiving service
 must belong to the same organization as the scenario. For direct OTLP ingestion, its API key needs `log_data`
 on the scenario's project.

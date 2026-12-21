@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Propagate simulation project, Agent Stream, run, and scenario UUIDs across instrumented HTTP calls. SDK loggers
   and `SplunkAOSpanProcessor` route spans from participating services to the scenario's Agent Stream on direct AO
   OTLP ingestion.
+  Instrumented requests to external APIs also carry these four UUIDs in W3C baggage.
 - Add `project_id` and `agent_stream_id` to `splunk_ao_context()`. Add `SimulationSpanProcessor` for an
   application-owned OpenTelemetry provider that needs simulation run and scenario span attributes.
 - Add `simulations.end_session()` and `simulations.end_run()`, with the `async_` variants. `end_run()` also ends each
