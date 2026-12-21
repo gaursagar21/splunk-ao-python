@@ -503,7 +503,7 @@ def test_openai_agents_simulation_routes_default_logger_at_trace_start(
         return simulation_logger
 
     resolve_logger = Mock(side_effect=get_logger)
-    monkeypatch.setattr(SplunkAOLoggerSingleton, "get", resolve_logger)
+    monkeypatch.setattr(SplunkAOLoggerSingleton(), "get", resolve_logger)
     processor = SplunkAOTracingProcessor(splunk_ao_logger=default_logger if explicit_logger else None)
     set_trace_processors([processor])
     try:
@@ -538,8 +538,12 @@ def test_openai_agents_simulation_routes_default_logger_at_trace_start(
             assert span.attributes["gen_ai.conversation.id"] == str(session.simulation_session_id)
             assert span.attributes["splunk_ao.simulation.run_id"] == str(session.simulation_run_id)
             assert span.attributes["splunk_ao.simulation.scenario_id"] == str(session.scenario_id)
+            assert span.resource.attributes["splunk_ao.project.id"] == str(session.project_id)
+            assert span.resource.attributes["splunk_ao.logstream.id"] == str(session.agent_stream_id)
         assert ordinary.attributes is not None
         assert "splunk_ao.simulation.run_id" not in ordinary.attributes
+        assert ordinary.resource.attributes["splunk_ao.project.id"] == "project-id"
+        assert ordinary.resource.attributes["splunk_ao.logstream.id"] == "stream-id"
         assert processor._trace_states == {}
     finally:
         set_trace_processors([])

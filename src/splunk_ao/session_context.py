@@ -11,6 +11,12 @@ from opentelemetry.baggage.propagation import W3CBaggagePropagator
 from opentelemetry.context import Context
 from opentelemetry.propagators import textmap
 
+from splunk_ao.simulation_context import (
+    context_with_simulation_baggage,
+    get_inbound_simulation_span_context,
+    get_simulation_span_context,
+)
+
 GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id"
 
 
@@ -100,9 +106,13 @@ class SplunkAOSessionPropagator(textmap.TextMapPropagator):
         context: Context | None = None,
         getter: textmap.Getter[textmap.CarrierT] = textmap.default_getter,
     ) -> Context:
-        extracted = self._delegate.extract(carrier, context=context, getter=getter)
+        base = context_with_simulation_baggage(context, None) if context is not None else None
+        extracted = self._delegate.extract(carrier, context=base, getter=getter)
+        # A delegate may inherit the current context. Read simulation IDs only from this carrier.
+        extracted = context_with_simulation_baggage(extracted, None)
         extracted = self._baggage.extract(carrier, context=extracted, getter=getter)
-        return _context_with_conversation_id(extracted, _baggage_session_id(extracted))
+        normalized = _context_with_conversation_id(extracted, _baggage_session_id(extracted))
+        return context_with_simulation_baggage(normalized, get_inbound_simulation_span_context(extracted))
 
     def inject(
         self,
@@ -112,6 +122,7 @@ class SplunkAOSessionPropagator(textmap.TextMapPropagator):
     ) -> None:
         active = context if context is not None else otel_context.get_current()
         normalized = _context_with_conversation_id(active, get_effective_session_id(context=active))
+        normalized = context_with_simulation_baggage(normalized, get_simulation_span_context(active))
         self._delegate.inject(carrier, context=normalized, setter=setter)
         self._baggage.inject(carrier, context=normalized, setter=setter)
 

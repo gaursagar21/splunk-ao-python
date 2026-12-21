@@ -51,6 +51,7 @@ from splunk_ao.exporter import (
 )
 from splunk_ao.exporter.diagnostics import get_export_health
 from splunk_ao.exporter.otel_pipeline import application_span_processor, build_otel_pipeline_exporter, use_otel_pipeline
+from splunk_ao.exporter.span_transform import route_simulation_span
 from splunk_ao.logger.control import ControlAppliesTo, ControlCheckStage, ControlResult
 from splunk_ao.logger.trace_metadata import TraceAttributes, capture_trace_attributes
 from splunk_ao.projects import Projects
@@ -80,7 +81,7 @@ from splunk_ao.schema.trace import (
     TracesIngestRequest,
 )
 from splunk_ao.session_context import clear_session_context, get_effective_session_id, set_session_context
-from splunk_ao.simulation_context import simulation_attributes
+from splunk_ao.simulation_context import SimulationSpanContext, get_simulation_span_context
 from splunk_ao.traces import Traces
 from splunk_ao.utils.decorators import async_warn_catch_exception, nop_async, nop_sync, warn_catch_exception
 from splunk_ao.utils.env_helpers import _get_mode_or_default
@@ -117,7 +118,7 @@ class OtelIds:
     display_name: str | None = None
     emits_otlp: bool = True
     trace_attributes: TraceAttributes = ()
-    simulation_attributes: TraceAttributes = ()
+    simulation: SimulationSpanContext | None = None
     has_exported_operation: bool = False
 
 
@@ -557,7 +558,7 @@ class SplunkAOLogger(TracesLogger):
                 session_id=get_effective_session_id(self.session_id),
                 display_name=display_name,
                 emits_otlp=not self._ingestion_hook,
-                simulation_attributes=simulation_attributes(),
+                simulation=get_simulation_span_context(),
             )
             self._otel_ids[step.id] = ids
             return ids
@@ -721,19 +722,16 @@ class SplunkAOLogger(TracesLogger):
                 if parent_ids is not None and parent_ids.parent_span_context is None:
                     parent_ids.has_exported_operation = True
                     attributes = parent_ids.trace_attributes
-            attributes += ids.simulation_attributes
-
-            self._sink.emit(
-                self._converter.convert_span(
-                    span=finished_step,
-                    span_context=ids.span_context,
-                    parent_span_context=self._export_parent_context(finished_step, ids),
-                    session_id=ids.session_id,
-                    resource=self._resource,
-                    trace_attributes=dict(attributes) if attributes else None,
-                    display_name=ids.display_name,
-                )
+            span = self._converter.convert_span(
+                span=finished_step,
+                span_context=ids.span_context,
+                parent_span_context=self._export_parent_context(finished_step, ids),
+                session_id=ids.session_id,
+                resource=self._resource,
+                trace_attributes=dict(attributes) if attributes else None,
+                display_name=ids.display_name,
             )
+            self._sink.emit(route_simulation_span(span, ids.simulation))
         except Exception:
             self._logger.warning("Failed to emit completed step %s.", finished_step.id, exc_info=True)
         finally:

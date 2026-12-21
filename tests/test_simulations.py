@@ -1027,6 +1027,8 @@ class TestSessions:
         assert ordinary_call.args[1].agent_stream_name == SESSION.agent_stream_name
         for exporter in (sdk_exporter, processor_exporter):
             simulated, ordinary = exporter.get_finished_spans()
+            assert simulated.resource.attributes["splunk_ao.project.id"] == str(PROJECT_ID)
+            assert simulated.resource.attributes["splunk_ao.logstream.id"] == str(AGENT_STREAM_ID)
             assert simulated.attributes["gen_ai.conversation.id"] == str(SESSION_ID)
             assert simulated.attributes["splunk_ao.simulation.run_id"] == str(RUN_ID)
             assert simulated.attributes["splunk_ao.simulation.scenario_id"] == str(SCENARIO_ID)
@@ -1083,7 +1085,9 @@ class TestSessions:
             assert call.kwargs["headers"]["logstreamid"] == str(session.agent_stream_id)
 
     @pytest.mark.usefixtures("o11y_telemetry")
-    def test_session_context_preserves_explicit_logger_routing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_simulation_routing_takes_precedence_over_a_configured_logger(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         # Given: an agent that exports its spans in memory
         exporter = InMemorySpanExporter()
         build_exporter = partial(logger_module.build_o11y_exporter, _exporter_factory=lambda **_: exporter)
@@ -1103,15 +1107,78 @@ class TestSessions:
                 answer()
             restored = splunk_ao_context.get_logger_instance()
 
-        # Then: explicit routes take precedence while spans retain the simulation's run and scenario IDs
+        # Then: the logger keeps its configured destination, and the simulation span goes to the scenario
         assert (default.project_id, default.agent_stream_id) == (str(SESSION.project_id), str(SESSION.agent_stream_id))
         assert (explicit.project_name, explicit.agent_stream_name) == ("Explicit", "explicit-stream")
         (span,) = exporter.get_finished_spans()
-        assert span.resource.attributes["splunk_ao.project.name"] == scoped.project_name == "Scoped"
-        assert span.resource.attributes["splunk_ao.logstream.name"] == scoped.agent_stream_name == "scoped-stream"
+        assert (scoped.project_name, scoped.agent_stream_name) == ("Scoped", "scoped-stream")
+        assert span.resource.attributes["splunk_ao.project.id"] == str(PROJECT_ID)
+        assert span.resource.attributes["splunk_ao.logstream.id"] == str(AGENT_STREAM_ID)
+        assert "splunk_ao.project.name" not in span.resource.attributes
         assert span.attributes["splunk_ao.simulation.run_id"] == str(RUN_ID)
         assert span.attributes["splunk_ao.simulation.scenario_id"] == str(SCENARIO_ID)
         assert restored is default
+
+    @pytest.mark.usefixtures("o11y_telemetry")
+    @pytest.mark.parametrize("trusted_baggage", (False, True), ids=("default", "trusted-downstream"))
+    def test_preconfigured_logger_uses_inbound_simulation_routing_only_when_enabled(
+        self, monkeypatch: pytest.MonkeyPatch, trusted_baggage: bool
+    ) -> None:
+        # Given: a downstream logger created before a simulation request
+        exporter = InMemorySpanExporter()
+        build_exporter = partial(logger_module.build_o11y_exporter, _exporter_factory=lambda **_: exporter)
+        monkeypatch.setattr(logger_module, "build_o11y_exporter", build_exporter)
+        monkeypatch.setattr(logger_module, "build_span_sink", build_span_sink)
+        downstream = splunk_ao_context.get_logger_instance(project="Downstream", agent_stream="regular-stream")
+        if trusted_baggage:
+            monkeypatch.setenv("SPLUNK_AO_TRUST_SIMULATION_BAGGAGE", "true")
+        else:
+            monkeypatch.delenv("SPLUNK_AO_TRUST_SIMULATION_BAGGAGE", raising=False)
+        keys = ("project_id", "agent_stream_id", "run_id", "scenario_id")
+        ids = (PROJECT_ID, AGENT_STREAM_ID, RUN_ID, SCENARIO_ID)
+        inbound = otel_context.Context()
+        for key, value in zip(keys, ids, strict=True):
+            inbound = baggage.set_baggage(f"splunk_ao.simulation.{key}", str(value), context=inbound)
+
+        # When: the request context ends before the SDK exports the completed spans
+        token = otel_context.attach(inbound)
+        try:
+            downstream.start_trace(input="request")
+            downstream.add_workflow_span(input="simulation", name="simulation")
+            downstream.conclude(conclude_all=True)
+        finally:
+            otel_context.detach(token)
+        downstream.start_trace(input="request")
+        downstream.add_workflow_span(input="regular", name="regular")
+        downstream.conclude(conclude_all=True)
+        downstream.flush()
+
+        # Then: only trusted inbound simulation spans go to the scenario's destination
+        received, regular = exporter.get_finished_spans()
+        if trusted_baggage:
+            assert received.resource.attributes["splunk_ao.project.id"] == str(PROJECT_ID)
+            assert received.resource.attributes["splunk_ao.logstream.id"] == str(AGENT_STREAM_ID)
+            assert received.attributes["splunk_ao.simulation.run_id"] == str(RUN_ID)
+            assert received.attributes["splunk_ao.simulation.scenario_id"] == str(SCENARIO_ID)
+        for span in (regular,) if trusted_baggage else (received, regular):
+            assert span.resource.attributes["splunk_ao.project.name"] == "Downstream"
+            assert span.resource.attributes["splunk_ao.logstream.name"] == "regular-stream"
+            assert "splunk_ao.simulation.run_id" not in span.attributes
+
+    @pytest.mark.usefixtures("o11y_telemetry")
+    def test_splunk_ao_context_selects_and_restores_routing_ids(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(logger_module, "build_o11y_exporter", lambda *_: InMemorySpanExporter())
+        with splunk_ao_context(project_id=str(PROJECT_ID), agent_stream_id=str(AGENT_STREAM_ID)):
+            outer = splunk_ao_context.get_logger_instance()
+            assert (outer.project_id, outer.agent_stream_id) == (str(PROJECT_ID), str(AGENT_STREAM_ID))
+            with pytest.raises(ValueError, match="both project name and ID"):
+                splunk_ao_context(project="invalid", project_id=str(OTHER_PROJECT_ID))
+            with pytest.raises(ValueError, match="both agent stream name and ID"):
+                splunk_ao_context(agent_stream="invalid", agent_stream_id=str(AGENT_STREAM_ID))
+            with splunk_ao_context(project="Inner", agent_stream="inner-stream"):
+                inner = splunk_ao_context.get_logger_instance()
+                assert (inner.project_name, inner.agent_stream_name) == ("Inner", "inner-stream")
+            assert splunk_ao_context.get_logger_instance() is outer
 
     def test_session_context_resolves_agent_control_target_without_a_logger(
         self, monkeypatch: pytest.MonkeyPatch

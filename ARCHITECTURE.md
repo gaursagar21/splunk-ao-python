@@ -112,9 +112,11 @@ normalizes an immutable copy; never mutate an ended span.
 OpenInference instrumentations can then flow directly to the backend. A2A follows this path and manages A2A-specific
 client/server wrapping and message-context propagation.
 
-The SDK logger and `SplunkAOSpanProcessor` capture simulation run and scenario IDs from `simulations.session_context()`
-when the operation starts. The helper selects the destination for SDK logger spans. The processor exports to its
-configured destination.
+The SDK logger and `SplunkAOSpanProcessor` capture simulation IDs and destination when the operation starts. The SDK
+reads the local `simulations.session_context()` or the simulation baggage on an inbound request. Capturing the values
+at span start preserves the destination and attributes when the span ends or exports in another context.
+Applications with their own exporters can register `SimulationSpanProcessor` to add the run and scenario attributes.
+Those exporters keep their configured destinations.
 A destination-only SDK scope inside a simulation inherits the current conversation ID. The simulation detaches from
 the decorator's caller trace or a manual trace on the scenario logger. It restores the caller's logging context on exit.
 
@@ -152,8 +154,20 @@ caller's context afterward; application traffic to the same host must remain ins
 shared configuration/API-client boundary, never by excluding deployment URLs globally.
 
 An explicit SDK session propagates as the standard W3C baggage member `gen_ai.conversation.id`.
-The SDK must not propagate authentication, deployment, Project, Agent Stream/log stream, experiment,
-endpoint, model, workflow, or agent identity in baggage.
+For simulation calls, supported instrumentation also sends four UUIDs in W3C baggage.
+
+| Baggage key | Value |
+| --- | --- |
+| `splunk_ao.simulation.project_id` | Scenario project ID |
+| `splunk_ao.simulation.agent_stream_id` | Scenario Agent Stream ID |
+| `splunk_ao.simulation.run_id` | Simulation run ID |
+| `splunk_ao.simulation.scenario_id` | Scenario ID |
+
+Inbound baggage can affect simulation tagging and routing only when the receiving process sets
+`SPLUNK_AO_TRUST_SIMULATION_BAGGAGE=true`. Enable it only behind ingress that accepts these keys from trusted services
+and strips them from outside requests. Local simulation context still propagates its UUIDs without this setting.
+Instrumented requests can send these UUIDs to external APIs, so filter them at egress as appropriate.
+Keep names, credentials, endpoints, and deployment or integration configuration local.
 
 Explicit session selection is ambient within the current thread or async execution context and is shared by logger
 instances in that context. The most recent explicit selection applies to subsequently started telemetry and outbound
@@ -195,13 +209,21 @@ Standard GenAI attributes and structured content are the interoperability contra
 values unless a documented SDK rule fills or sanitizes them. SDK-specific wire attributes belong under `splunk_ao.*`.
 Export does not create SDK aliases for standard GenAI attributes.
 
-Routing is transport metadata, not an ordinary per-span override:
+The SDK evaluates destinations in this order.
 
-1. Resolve Project and Agent Stream by name XOR ID.
-2. Apply precedence: explicit call, active `splunk_ao_context`, environment, deployment default.
-3. Capture routing when the exporter is built.
-4. Stamp the authoritative selection in both request headers and OTel Resource attributes.
-5. Ignore/remove conflicting reserved keys from `OTEL_RESOURCE_ATTRIBUTES`.
+1. The local simulation session context.
+2. A complete set of valid simulation UUIDs in inbound baggage on a service that accepts it.
+3. The configured destination, using explicit arguments, active `splunk_ao_context`, and environment variables in that order.
+4. The deployment default.
+
+Resolve configured Project and Agent Stream selection by name XOR ID. Capture the configured fallback when the
+exporter is built. For simulation spans, normalized copies carry the selected project and stream IDs in their OTel
+Resource attributes. One export can contain spans with different Resources. The Resource routing takes precedence over
+the request headers for those spans. Remove conflicting reserved keys from `OTEL_RESOURCE_ATTRIBUTES`.
+
+The route selects the destination within the service's existing deployment and credentials. A receiving service
+must belong to the same organization as the scenario. For direct OTLP ingestion, its API key needs `log_data`
+on the scenario's project.
 
 Changing routing requires tests for precedence, name/ID exclusivity, headers, Resource attributes, and both deployment
 modes. It also requires attention to when exporters/configuration singletons are constructed and reset.

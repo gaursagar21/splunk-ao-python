@@ -1,4 +1,5 @@
 from collections.abc import Generator, Iterator, Mapping
+from uuid import uuid4
 
 import pytest
 from opentelemetry import baggage, context, trace
@@ -9,7 +10,13 @@ from splunk_ao import extract_tracing_context, get_tracing_headers
 from splunk_ao.exceptions import SplunkAOLoggerException
 from splunk_ao.logger import SplunkAOLogger
 from splunk_ao.logger.logger import _otel_context_state
-from splunk_ao.session_context import GEN_AI_CONVERSATION_ID, _session_id_context
+from splunk_ao.session_context import GEN_AI_CONVERSATION_ID, _session_id_context, extract_session_context
+from splunk_ao.simulation_context import (
+    SimulationSpanContext,
+    get_inbound_simulation_span_context,
+    get_simulation_span_context,
+    simulation_span_context,
+)
 
 
 class RecordingSink:
@@ -235,6 +242,113 @@ def test_local_session_overrides_inbound_conversation_when_injecting() -> None:
     extracted = extract_tracing_context(headers)
     assert baggage.get_baggage(GEN_AI_CONVERSATION_ID, context=extracted) == "local-session"
     assert baggage.get_baggage("unrelated", context=extracted) == "value"
+
+
+def _simulation_baggage(simulation: SimulationSpanContext) -> dict[str, str]:
+    return {
+        "splunk_ao.simulation.project_id": str(simulation.project_id),
+        "splunk_ao.simulation.agent_stream_id": str(simulation.agent_stream_id),
+        "splunk_ao.simulation.run_id": str(simulation.run_id),
+        "splunk_ao.simulation.scenario_id": str(simulation.scenario_id),
+    }
+
+
+def test_simulation_baggage_keeps_the_local_bundle_until_the_scope_exits(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Given: a request with inbound simulation baggage and an unrelated value
+    monkeypatch.setenv("SPLUNK_AO_TRUST_SIMULATION_BAGGAGE", "TrUe")
+    inbound = SimulationSpanContext(uuid4(), uuid4(), uuid4(), uuid4())
+    local = SimulationSpanContext(uuid4(), uuid4(), uuid4(), uuid4())
+    carrier = {
+        "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "baggage": ",".join(f"{key}={value.upper()}" for key, value in _simulation_baggage(inbound).items())
+        + ",unrelated=value",
+    }
+    remote = extract_tracing_context(carrier)
+    assert baggage.get_all(context=remote) == {**_simulation_baggage(inbound), "unrelated": "value"}
+    token = context.attach(remote)
+    try:
+        # When: a local simulation scope starts and makes an outbound call
+        with simulation_span_context(local):
+            assert get_simulation_span_context(remote) == local
+            assert get_inbound_simulation_span_context(extract_tracing_context(carrier)) == inbound
+            outgoing = extract_tracing_context(get_tracing_headers())
+            assert baggage.get_all(context=outgoing) == {**_simulation_baggage(local), "unrelated": "value"}
+
+        # Then: forwarding uses inbound IDs again after the local scope exits
+        assert get_simulation_span_context() == inbound
+        forwarded = extract_tracing_context(get_tracing_headers())
+        assert baggage.get_all(context=forwarded) == baggage.get_all(context=remote)
+    finally:
+        context.detach(token)
+
+    assert get_simulation_span_context() is None
+
+
+@pytest.mark.parametrize("problem", ["absent", "partial", "invalid", "project-not-v4", "stream-not-v4"])
+def test_extracting_invalid_simulation_baggage_cannot_reuse_the_prior_bundle(
+    problem: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: the starting context already holds valid simulation IDs
+    monkeypatch.setenv("SPLUNK_AO_TRUST_SIMULATION_BAGGAGE", "true")
+    prior = SimulationSpanContext(uuid4(), uuid4(), uuid4(), uuid4())
+    incoming = _simulation_baggage(SimulationSpanContext(uuid4(), uuid4(), uuid4(), uuid4()))
+    prior_headers = {"baggage": ",".join(f"{key}={value}" for key, value in _simulation_baggage(prior).items())}
+    prior_context = extract_tracing_context(prior_headers)
+    assert get_inbound_simulation_span_context(prior_context) == prior
+
+    # When: a different carrier has missing or invalid simulation IDs
+    if problem == "absent":
+        incoming.clear()
+    elif problem == "partial":
+        del incoming["splunk_ao.simulation.scenario_id"]
+    elif problem == "project-not-v4":
+        incoming["splunk_ao.simulation.project_id"] = "550e8400-e29b-11d4-a716-446655440000"
+    elif problem == "stream-not-v4":
+        incoming["splunk_ao.simulation.agent_stream_id"] = "550e8400-e29b-11d4-a716-446655440000"
+    else:
+        incoming["splunk_ao.simulation.scenario_id"] = "not-a-uuid"
+    incoming["unrelated"] = "fresh"
+    extracted = extract_session_context(
+        {"baggage": ",".join(f"{key}={value}" for key, value in incoming.items())}, context=prior_context
+    )
+
+    # Then: none of the simulation IDs survive extraction
+    assert get_inbound_simulation_span_context(extracted) is None
+    assert baggage.get_all(context=extracted) == {"unrelated": "fresh"}
+    assert get_inbound_simulation_span_context(prior_context) == prior
+
+
+@pytest.mark.parametrize("trust_setting", [None, "1", " true "])
+def test_untrusted_simulation_baggage_is_dropped_on_extract_and_inject(
+    trust_setting: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given: the service has not enabled trust for simulation baggage
+    if trust_setting is None:
+        monkeypatch.delenv("SPLUNK_AO_TRUST_SIMULATION_BAGGAGE", raising=False)
+    else:
+        monkeypatch.setenv("SPLUNK_AO_TRUST_SIMULATION_BAGGAGE", trust_setting)
+    simulation = SimulationSpanContext(uuid4(), uuid4(), uuid4(), uuid4())
+    simulation_values = _simulation_baggage(simulation)
+    values = {**simulation_values, "unrelated": "value"}
+    extracted = extract_tracing_context(
+        {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "baggage": ",".join(f"{key}={value}" for key, value in values.items()),
+        }
+    )
+    assert baggage.get_all(context=extracted) == {"unrelated": "value"}
+
+    # When: upstream middleware adds the same routing keys directly to the OTel context
+    attached = extracted
+    for key, value in simulation_values.items():
+        attached = baggage.set_baggage(key, value, context=attached)
+    token = context.attach(attached)
+    try:
+        # Then: the SDK neither consumes nor forwards those keys without opt-in
+        assert get_simulation_span_context() is None
+        assert get_tracing_headers()["baggage"] == "unrelated=value"
+    finally:
+        context.detach(token)
 
 
 def test_inbound_conversation_overrides_compatibility_logger_field_for_path1() -> None:
