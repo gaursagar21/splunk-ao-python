@@ -121,7 +121,7 @@ from splunk_ao.schema.simulations import (
     StringToolResult,
 )
 from splunk_ao.shared.exceptions import _project_not_found_error, _resolve_project_identifiers
-from splunk_ao.simulation_context import simulation_span_context
+from splunk_ao.simulation_context import SimulationSpanContext, simulation_span_context
 
 __all__ = [
     "NAME_CACHE_TTL_SECONDS",
@@ -1201,13 +1201,12 @@ async def async_start_run(
 
 @contextmanager
 def session_context(session: SimulationSession, /) -> Iterator[None]:
-    """Route SDK logger spans using the session's project and agent stream IDs.
+    """Scope the simulation destination and IDs to work done for this session.
 
-    The SDK logger and Splunk AO span processor add the session, simulation run, and scenario IDs to spans
-    started in the block. The span processor uses its configured export destination. A nested logging scope
-    that changes the destination inherits the conversation ID unless it supplies a session ID. A simulation
-    uses a separate trace context inside a logged SDK call or a manual trace on the scenario logger. The
-    caller's logging context is restored on exit.
+    Instrumented outbound calls propagate the project ID, agent stream ID, run ID, and scenario ID as W3C baggage.
+    Receiving SDK services must set ``SPLUNK_AO_TRUST_SIMULATION_BAGGAGE=true`` to use those IDs.
+    A simulation uses a separate trace context inside a logged SDK call or a manual trace on the scenario logger.
+    The caller's logging context is restored on exit.
 
     Parameters
     ----------
@@ -1215,7 +1214,13 @@ def session_context(session: SimulationSession, /) -> Iterator[None]:
         The session returned by :func:`start_session` or :func:`async_start_session`.
     """
     _require_instance(session, SimulationSession, "session")
-    with _simulation_logging_context(session), simulation_span_context(session.simulation_run_id, session.scenario_id):
+    simulation = SimulationSpanContext(
+        project_id=session.project_id,
+        agent_stream_id=session.agent_stream_id,
+        run_id=session.simulation_run_id,
+        scenario_id=session.scenario_id,
+    )
+    with _simulation_logging_context(session), simulation_span_context(simulation):
         yield
 
 

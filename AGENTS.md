@@ -126,10 +126,12 @@ CI supports Python 3.11–3.14; root CI also spans Linux, macOS, and Windows.
 - Detection lives in `deployment.py::resolve_deployment()`. Never mix O11y and standalone variable sets.
 - `SPLUNK_AO_USE_OTEL_PIPELINE=true` sends telemetry through the OTel pipeline while preserving API authentication.
   Use standard OTLP transport settings and keep AO credentials out of the receiver's request headers.
-- Project/Agent Stream selection is name XOR ID. Precedence is explicit argument, active context, environment, then
-  deployment defaults. Routing must agree in OTLP headers and Resource attributes.
-- `simulations.session_context()` selects the scenario's project and stream for SDK logger spans. Capture run and
-  scenario attributes when the SDK logger or Splunk AO span processor starts a span.
+- Configured project and Agent Stream selection is name XOR ID. Precedence is explicit argument, active context,
+  environment, then deployment defaults. Configured routing must agree in OTLP headers and Resource attributes.
+- On direct AO export, simulation spans use the local session route, or validated inbound UUIDs when the receiving
+  service explicitly trusts simulation baggage. Capture the route and simulation attributes at span start. Direct
+  AO ingestion uses the Resource destination. Cloud and generic OTLP exporters keep the configured destination.
+  Never use baggage to select a credential or endpoint.
   Destination-only SDK scopes inside a simulation inherit the current conversation ID. The default OpenAI Agents
   processor selects its logger at simulation trace start and uses it for every callback on that trace.
 - `OTEL_RESOURCE_ATTRIBUTES` is not an SDK routing override. Remove reserved routing keys before merging it.

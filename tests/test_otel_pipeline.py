@@ -1,9 +1,11 @@
+import gc
 import gzip
 from contextvars import ContextVar
 from unittest.mock import AsyncMock, Mock
+from uuid import UUID, uuid4
 
 import pytest
-from opentelemetry import trace
+from opentelemetry import context, trace
 from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter as GrpcExporter
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.sdk.resources import Resource
@@ -12,11 +14,13 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from splunk_ao import LlmSpan, SplunkAOLogger, otel
+from splunk_ao.deployment import StandaloneConfig
 from splunk_ao.exporter.config import RoutingAttrs
 from splunk_ao.exporter.otel_pipeline import build_otel_pipeline_exporter, use_otel_pipeline
 from splunk_ao.exporter.sink import build_span_sink
 from splunk_ao.logger import logger as logger_module
 from splunk_ao.shared.exceptions import ConfigurationError
+from splunk_ao.simulation_context import SimulationSpanContext, context_with_simulation_baggage, simulation_span_context
 
 PROJECT = "84d2ee44-b096-440e-a33b-4156d2b24b65"
 STREAM = "56d5d8f7-a035-4019-a400-8048d46c0698"
@@ -163,8 +167,9 @@ def test_otlp_http_sends_protobuf_with_trace_specific_options(pipeline, monkeypa
     receiver = requests_mock.post(endpoint, content=b"")
     provider = TracerProvider()
     provider.add_span_processor(otel.SplunkAOSpanProcessor(project_id=PROJECT, SpanProcessor=SimpleSpanProcessor))
+    simulation = SimulationSpanContext(uuid4(), uuid4(), uuid4(), uuid4())
     try:
-        with provider.get_tracer(__name__).start_as_current_span("OTLP operation"):
+        with simulation_span_context(simulation), provider.get_tracer(__name__).start_as_current_span("OTLP operation"):
             pass
     finally:
         provider.shutdown()
@@ -181,6 +186,157 @@ def test_otlp_http_sends_protobuf_with_trace_specific_options(pipeline, monkeypa
     (scope,) = resource.scope_spans
     (span,) = scope.spans
     assert span.name == "OTLP operation"
-    assert {attr.key: attr.value.string_value for attr in resource.resource.attributes}[
-        "splunk_ao.project.id"
-    ] == PROJECT
+    resource_attributes = {attr.key: attr.value.string_value for attr in resource.resource.attributes}
+    assert resource_attributes["splunk_ao.project.id"] == PROJECT
+    assert resource_attributes.get("splunk_ao.logstream.id") != str(simulation.agent_stream_id)
+    span_attributes = {attr.key: attr.value.string_value for attr in span.attributes}
+    assert span_attributes["splunk_ao.simulation.run_id"] == str(simulation.run_id)
+    assert span_attributes["splunk_ao.simulation.scenario_id"] == str(simulation.scenario_id)
+
+
+def test_simulation_routes_stay_with_native_spans_in_one_direct_otlp_batch(monkeypatch, requests_mock):
+    monkeypatch.setenv("SPLUNK_AO_USE_OTEL_PIPELINE", "false")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", "none")
+    monkeypatch.setenv("SPLUNK_AO_TRUST_SIMULATION_BAGGAGE", "true")
+    monkeypatch.setenv("OTEL_BSP_SCHEDULE_DELAY", "60000")
+    monkeypatch.setenv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "512")
+    deployment = StandaloneConfig.from_env()
+    receiver = requests_mock.post(deployment.otlp_endpoint, content=b"")
+    local = SimulationSpanContext(uuid4(), uuid4(), uuid4(), uuid4())
+    upstream = SimulationSpanContext(uuid4(), uuid4(), uuid4(), uuid4())
+    parent = context_with_simulation_baggage(context.Context(), upstream)
+    schema_url = "https://opentelemetry.io/schemas/1.38.0"
+    provider = TracerProvider(
+        resource=Resource(
+            {
+                "service.name": "checkout",
+                "splunk_ao.agentstream.id": str(uuid4()),
+                "galileo.experiment.id": str(uuid4()),
+            },
+            schema_url=schema_url,
+        )
+    )
+    provider.add_span_processor(otel.SplunkAOSpanProcessor(project_id=PROJECT, agent_stream_id=STREAM))
+    tracer = provider.get_tracer(__name__)
+    try:
+        # Given: explicitly supplied parent baggage and a higher-priority local simulation.
+        with simulation_span_context(local):
+            local_span = tracer.start_span("local", context=parent)
+        # When: the local span ends after its context exits, next to inbound and ordinary spans.
+        local_span.end()
+        tracer.start_span("inbound", context=parent).end()
+        tracer.start_span(
+            "ordinary",
+            attributes={
+                "splunk_ao.project.id": str(upstream.project_id),
+                "splunk_ao.agentstream.id": str(upstream.agent_stream_id),
+                "splunk_ao.simulation.project_id": str(upstream.project_id),
+                "splunk_ao.simulation.agent_stream_id": str(upstream.agent_stream_id),
+            },
+        ).end()
+        assert provider.force_flush()
+    finally:
+        provider.shutdown()
+
+    # Then: the one request has three distinct Resources and keeps its configured auth.
+    assert receiver.call_count == 1
+    assert receiver.last_request.headers["splunk-ao-api-key"] == deployment.api_key.get_secret_value()
+    resources = ExportTraceServiceRequest.FromString(receiver.last_request.body).resource_spans
+    assert len(resources) == 3
+    encoded = {}
+    for group in resources:
+        assert group.schema_url == schema_url
+        resource = {item.key: item.value.string_value for item in group.resource.attributes}
+        assert resource["service.name"] == "checkout"
+        assert "splunk_ao.agentstream.id" not in resource
+        assert "galileo.experiment.id" not in resource
+        for scope in group.scope_spans:
+            for span in scope.spans:
+                attrs = {item.key: item.value.string_value for item in span.attributes}
+                encoded[span.name] = (resource, attrs)
+
+    for name, simulation in (("local", local), ("inbound", upstream)):
+        resource, attrs = encoded[name]
+        assert resource["splunk_ao.project.id"] == str(simulation.project_id)
+        assert resource["splunk_ao.logstream.id"] == str(simulation.agent_stream_id)
+        assert attrs["splunk_ao.simulation.run_id"] == str(simulation.run_id)
+        assert attrs["splunk_ao.simulation.scenario_id"] == str(simulation.scenario_id)
+    ordinary_resource, ordinary_attrs = encoded["ordinary"]
+    assert ordinary_resource["splunk_ao.project.id"] == PROJECT
+    assert ordinary_resource["splunk_ao.logstream.id"] == STREAM
+    assert "splunk_ao.project.id" not in ordinary_attrs
+    assert "splunk_ao.agentstream.id" not in ordinary_attrs
+    assert "splunk_ao.simulation.run_id" not in ordinary_attrs
+    assert "splunk_ao.simulation.scenario_id" not in ordinary_attrs
+
+
+def test_simulation_exports_split_direct_batches_with_more_than_sixteen_destinations(monkeypatch, requests_mock):
+    monkeypatch.setenv("SPLUNK_AO_USE_OTEL_PIPELINE", "false")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION", "none")
+    monkeypatch.setenv("OTEL_BSP_SCHEDULE_DELAY", "60000")
+    monkeypatch.setenv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "512")
+    receiver = requests_mock.post(StandaloneConfig.from_env().otlp_endpoint, content=b"")
+    provider = TracerProvider()
+    provider.add_span_processor(otel.SplunkAOSpanProcessor(project_id=PROJECT, agent_stream_id=STREAM))
+    tracer = provider.get_tracer(__name__)
+    try:
+        # Given: 17 destinations with two spans each, plus one ordinary span.
+        # When: all spans are flushed together.
+        for _ in range(17):
+            simulation = SimulationSpanContext(UUID(PROJECT), uuid4(), uuid4(), uuid4())
+            with simulation_span_context(simulation):
+                tracer.start_span("first").end()
+                tracer.start_span("second").end()
+        tracer.start_span("ordinary").end()
+        assert provider.force_flush()
+    finally:
+        provider.shutdown()
+
+    # Then: no request exceeds the routing limit or loses spans.
+    requests = [ExportTraceServiceRequest.FromString(request.body) for request in receiver.request_history]
+    assert [len(request.resource_spans) for request in requests] == [16, 2]
+    assert (
+        sum(
+            len(scope.spans)
+            for request in requests
+            for resource in request.resource_spans
+            for scope in resource.scope_spans
+        )
+        == 35
+    )
+
+
+def test_plain_simulation_processor_adds_tags_without_changing_provider_resource(monkeypatch):
+    monkeypatch.setenv("SPLUNK_AO_TRUST_SIMULATION_BAGGAGE", "true")
+    provider = TracerProvider(resource=Resource({"service.name": "billing"}))
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(otel.SimulationSpanProcessor())
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    simulation = SimulationSpanContext(uuid4(), uuid4(), uuid4(), uuid4())
+    parent = context_with_simulation_baggage(context.Context(), simulation)
+    try:
+        provider.get_tracer(__name__).start_span("plain", context=parent).end()
+        (span,) = exporter.get_finished_spans()
+        assert dict(span.attributes or {}) == dict(simulation.span_attributes())
+        assert dict(span.resource.attributes) == {"service.name": "billing"}
+    finally:
+        provider.shutdown()
+
+
+def test_native_processor_releases_unfinished_simulation_route_during_a_route_update():
+    provider = TracerProvider()
+    processor = otel.SplunkAOSpanProcessor(_exporter=InMemorySpanExporter())
+    provider.add_span_processor(processor)
+    try:
+        with simulation_span_context(SimulationSpanContext(uuid4(), uuid4(), uuid4(), uuid4())):
+            unfinished = provider.get_tracer(__name__).start_span("unfinished")
+        assert len(processor._simulation_routes) == 1
+        with processor._simulation_routes_lock:
+            # Detect a non-reentrant lock before triggering the cleanup callback.
+            assert processor._simulation_routes_lock.acquire(blocking=False)
+            processor._simulation_routes_lock.release()
+            del unfinished
+            gc.collect()
+            assert not processor._simulation_routes
+    finally:
+        provider.shutdown()
