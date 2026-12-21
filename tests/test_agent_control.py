@@ -120,6 +120,26 @@ def test_get_agent_control_target_prefers_scoped_ids_and_restores_environment(mo
     assert environment_target == AgentControlTarget("log_stream", env_stream_id, env_project_id)
 
 
+@pytest.mark.parametrize("project_name", (None, "scope-project"))
+def test_get_agent_control_target_uses_env_project_id_only_without_a_scoped_project(
+    monkeypatch: pytest.MonkeyPatch, project_name: str | None
+) -> None:
+    # Given: the default audit project ID and a scoped stream ID
+    env_project_id, context_stream_id = str(uuid4()), str(uuid4())
+    explicit_project_id = str(uuid4())
+    monkeypatch.setenv("SPLUNK_AO_PROJECT_ID", env_project_id)
+
+    # When: resolving the stream with and without an explicit audit project ID
+    with splunk_ao_context(project=project_name, agent_stream_id=context_stream_id):
+        target = get_agent_control_target()
+        target_with_audit_override = get_agent_control_target(project_id=explicit_project_id)
+
+    # Then: a scoped project name prevents use of the default audit project ID
+    expected_project_id = env_project_id if project_name is None else None
+    assert target == AgentControlTarget("log_stream", context_stream_id, expected_project_id)
+    assert target_with_audit_override == AgentControlTarget("log_stream", context_stream_id, explicit_project_id)
+
+
 def test_get_agent_control_target_rejects_invalid_scoped_stream_id() -> None:
     # Given: a configured stream ID that is not a UUID
     with splunk_ao_context(agent_stream_id="prod"):

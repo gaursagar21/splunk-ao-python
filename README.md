@@ -872,6 +872,9 @@ This setting applies to the whole SDK process. Local simulation context and its 
 without it. Instrumented requests can send these UUIDs to external APIs. Strip the keys before forwarding
 requests to receivers that should not get them.
 
+Copy the active Python context when you start a worker thread that logs child steps for the request.
+The current A2A receiver reads trace links only.
+
 ##### Configure a dedicated simulation deployment
 
 If a service handles one scenario exclusively, set the destination for each process that uses the SDK.
