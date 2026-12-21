@@ -287,10 +287,13 @@ class SplunkAOSpanProcessor(SpanProcessor):
             for key, value in simulation.span_attributes():
                 span.set_attribute(key, value)
             span_context = span.get_span_context()
-            key = (span_context.trace_id, span_context.span_id)
+            route_key = (span_context.trace_id, span_context.span_id)
             with self._simulation_routes_lock:
                 # An unfinished span can be discarded without an on_end callback.
-                self._simulation_routes[key] = (ref(span, partial(self._discard_simulation_route, key)), simulation)
+                self._simulation_routes[route_key] = (
+                    ref(span, partial(self._discard_simulation_route, route_key)),
+                    simulation,
+                )
 
         # Set dataset attributes for ground truth/reference output support
         _apply_dataset_attributes(
