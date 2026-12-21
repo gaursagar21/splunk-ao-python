@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   logger spans to that stream. The SDK logger and Splunk AO span processor attach the session, run, and scenario IDs.
   The default OpenAI Agents processor selects the active logger at the start of a simulation trace.
 - Propagate simulation project, Agent Stream, run, and scenario UUIDs across instrumented HTTP calls. SDK loggers
-  and `SplunkAOSpanProcessor` route spans from participating services to the scenario's Agent Stream.
+  and `SplunkAOSpanProcessor` route spans from participating services to the scenario's Agent Stream on direct AO
+  OTLP ingestion.
 - Add `project_id` and `agent_stream_id` to `splunk_ao_context()`. Add `SimulationSpanProcessor` for an
   application-owned OpenTelemetry provider that needs simulation run and scenario span attributes.
 - Add `simulations.end_session()` and `simulations.end_run()`, with the `async_` variants. `end_run()` also ends each
@@ -23,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Simulation routing takes precedence over a nested destination-only `splunk_ao_context()` for SDK-managed export.
 - Deploy the Agent Observability API update before using this SDK to start simulations. Run start now requires the
   project, scenario, and agent stream IDs and names in the API response.
 - Code that constructs `SimulationRun` or `SimulationSession` directly now supplies `project_name`, `scenario_name`,

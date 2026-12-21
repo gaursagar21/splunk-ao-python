@@ -842,6 +842,10 @@ finally:
 
 ##### Routing simulation spans
 
+Dynamic destination selection is supported for direct AO OTLP ingestion. For Splunk Observability Cloud,
+use the [dedicated simulation deployment](#configure-a-dedicated-simulation-deployment) below while
+dynamic routing through the Cloud gateway awaits validation.
+
 Call `configure_distributed_tracing()` at startup to set up SDK-managed export and propagation together. Use
 `instrument_distributed_tracing()` when you configure processors and exporters yourself. The
 [automatic setup](#automatic-http-distributed-tracing) lists the supported clients and server frameworks.
